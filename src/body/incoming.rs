@@ -8,11 +8,16 @@ use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 #[cfg(feature = "http3")]
 use http_body_util::combinators::BoxBody;
+#[cfg(feature = "http2")]
+use http2::ext::HeaderOrder;
 
 use super::{DecodedLength, chan};
-#[cfg(feature = "http2")]
-use crate::proto::http2::ping;
 use crate::{Error, Result};
+#[cfg(feature = "http2")]
+use crate::{
+    ext::RawTrailers,
+    proto::http2::{ordered_fields, ping},
+};
 
 /// A stream of [`Bytes`], used when receiving bodies from the network.
 ///
@@ -34,6 +39,7 @@ enum Kind {
         recv: http2::RecvStream,
         content_length: DecodedLength,
         data_done: bool,
+        raw_trailers: RawTrailers,
     },
     #[cfg(feature = "http3")]
     H3(BoxBody<Bytes, Error>),
@@ -87,6 +93,7 @@ impl Incoming {
         recv: http2::RecvStream,
         mut content_length: DecodedLength,
         ping: ping::Recorder,
+        raw_trailers: RawTrailers,
     ) -> Self {
         // If the stream is already EOS, then the "unknown length" is clearly
         // actually ZERO.
@@ -100,6 +107,7 @@ impl Incoming {
                 recv,
                 content_length,
                 data_done: false,
+                raw_trailers,
             },
         }
     }
@@ -131,6 +139,7 @@ impl Body for Incoming {
                 ref mut recv,
                 ref mut content_length,
                 ref mut data_done,
+                ref raw_trailers,
             } => {
                 if !*data_done {
                     match ready!(recv.poll_data(cx)) {
@@ -155,8 +164,16 @@ impl Body for Incoming {
                 }
 
                 // after data, check trailers
-                match ready!(recv.poll_trailers(cx)) {
-                    Ok(t) => Poll::Ready(Ok(t.map(Frame::trailers)).transpose()),
+                match ready!(recv.poll_trailers_with_order(cx)) {
+                    Ok(t) => {
+                        let t = t.map(|(trailers, HeaderOrder(order))| {
+                            raw_trailers
+                                .0
+                                .get_or_init(|| ordered_fields(&trailers, order));
+                            Frame::trailers(trailers)
+                        });
+                        Poll::Ready(Ok(t).transpose())
+                    }
                     Err(e) => {
                         let err = ping.ensure_not_timed_out().err();
                         Poll::Ready(Some(Err(err.unwrap_or_else(|| Error::new_h2(e)))))
@@ -291,7 +308,7 @@ mod tests {
         // the size by too much.
 
         let body_size = mem::size_of::<Incoming>();
-        let body_expected_size = mem::size_of::<u64>() * 5;
+        let body_expected_size = mem::size_of::<u64>() * 6;
         assert!(
             body_size <= body_expected_size,
             "Body size = {body_size} <= {body_expected_size}",

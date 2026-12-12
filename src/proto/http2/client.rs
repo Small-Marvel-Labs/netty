@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker, ready},
     time::Instant,
@@ -21,19 +21,22 @@ use futures_util::{
     stream::{FusedStream, FuturesUnordered, Stream},
     task::AtomicWaker,
 };
-use http::{Method, Request, Response};
+use http::{HeaderName, Method, Request, Response, StatusCode, Uri, header::HOST, uri::Authority};
 use http_body::Body;
 use http2::{
-    Reason, SendStream,
-    client::{Builder, Connection, ResponseFuture, SendRequest},
-    ext::Protocol,
+    Reason, RecvStream, SendStream,
+    client::{
+        Builder, Connection, Control, PushPromises, PushedResponseFuture, ResponseFuture,
+        SendRequest,
+    },
+    ext::{ExtendedConnect, HeaderOrder, Protocol},
 };
 use pin_project_lite::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use self::passes::{Parts, Passes};
 use super::{
-    PipeToSendStream, SendBuf, ping,
+    PipeToSendStream, SendBuf, ordered_fields, ping,
     ping::{Ponger, Recorder},
     upgrade::CONNECT_UDP,
 };
@@ -42,7 +45,10 @@ use crate::{
     body::{self, Incoming},
     dispatch::{self, Callback, Envelope, TrySendError},
     error::BoxError,
-    ext::OnPreserveHeader,
+    ext::{
+        ExpectContinue, HostAsAuthority, NoImpliedContentLength, OnInformational, OnPreserveHeader,
+        PushedResponse, RawHeaders, RawTrailers, ServerPush,
+    },
     proto::{Dispatched, headers},
     rt::{
         Sleep, Time, Timer,
@@ -73,6 +79,49 @@ type PipeCancelTx = oneshot::Sender<()>;
 /// Settles once the caller cancels the request, or closes once its response settled.
 type PipeCancelRx = oneshot::Receiver<()>;
 
+/// The request bodies a connection still has to send, or the data of which it still
+/// holds queued (see `conn::http2::Builder::sending_bodies`).
+#[derive(Debug, Default)]
+pub struct SendingBodies {
+    count: AtomicUsize,
+    none: AtomicWaker,
+}
+
+impl SendingBodies {
+    /// Whether the connection still has some to send, `cx` woken once it has none.
+    pub fn poll_any(&self, cx: &mut Context<'_>) -> bool {
+        self.none.register(cx.waker());
+        self.count.load(Ordering::Acquire) > 0
+    }
+}
+
+/// What a connection's caller shares with it (see `conn::http2::Builder::sending_bodies`):
+/// its request bodies still to send, and whether a request canceled now sends the rest of
+/// its body rather than resetting its stream.
+#[derive(Clone)]
+pub(crate) struct BodiesSent {
+    pub(crate) sending: Arc<SendingBodies>,
+    pub(crate) finishes: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// A request body still to send, counted in its connection's [`SendingBodies`] until dropped.
+struct Sending(Arc<SendingBodies>);
+
+impl Sending {
+    fn new(sending: &Arc<SendingBodies>) -> Self {
+        sending.count.fetch_add(1, Ordering::AcqRel);
+        Sending(Arc::clone(sending))
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.none.wake();
+        }
+    }
+}
+
 pub(crate) async fn handshake<T, B, E>(
     io: T,
     req_rx: ClientRx<B>,
@@ -80,6 +129,7 @@ pub(crate) async fn handshake<T, B, E>(
     ping_config: ping::Config,
     mut exec: E,
     timer: Time,
+    bodies_sent: Option<BodiesSent>,
 ) -> Result<ClientTask<B>>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -130,12 +180,14 @@ where
         conn_drop_ref: conn_drop_ref.clone(),
         executor: exec.clone(),
         spawn_pipe: |exec, pipe| exec.execute_h2_future(H2ClientFuture::Pipe { pipe }),
+        spawn_push: |exec, forward| exec.execute_h2_future(H2ClientFuture::Push { forward }),
         gate: ConnectGate::new(peer.clone()),
         h2_tx: h2_tx.clone(),
         req_rx,
         fut_ctx: None,
         closing: None,
         done: Some(done),
+        bodies_sent,
     };
     let task = ConnTask::new(conn, conn_drop_rx, peer.clone(), dispatch);
     exec.execute_h2_future(H2ClientFuture::Task {
@@ -421,8 +473,8 @@ impl PeerSettings {
 /// A request and the callback that completes it.
 type Queued<B> = (Request<B>, Callback<Request<B>, Response<Incoming>>);
 
-/// Holds extended CONNECT requests until the server's SETTINGS allow or refuse them
-/// ([RFC 8441 §3](https://www.rfc-editor.org/rfc/rfc8441#section-3)).
+/// Holds extended CONNECT requests, and the requests after them, until the server's SETTINGS
+/// allow or refuse them ([RFC 8441 §3](https://www.rfc-editor.org/rfc/rfc8441#section-3)).
 ///
 /// Only the dispatcher uses it. Refusing needs no stream capacity, so it settles before
 /// the dispatcher waits to open a stream; admitted requests take the normal send path.
@@ -445,42 +497,38 @@ impl<B> ConnectGate<B> {
         self.parked.is_empty()
     }
 
-    /// Lets a request through, or parks or refuses an extended CONNECT.
+    /// Lets a request through, or parks or refuses an extended CONNECT. A request after a
+    /// parked one is parked behind it, so requests go out in the order they came.
     fn admit(&mut self, (req, cb): Queued<B>, cx: &mut Context<'_>) -> Option<Queued<B>> {
-        if req.extensions().get::<Protocol>().is_none() {
-            return Some((req, cb));
-        }
-        match self.peer.poll_extended_connect(cx) {
-            Poll::Ready(true) => Some((req, cb)),
-            Poll::Ready(false) => {
-                cb.send(Err(refused(req)));
-                None
+        if self.parked.is_empty() {
+            if !is_extended_connect(&req) {
+                return Some((req, cb));
             }
-            // A connection that ends first returns parked requests unsent.
-            Poll::Pending => {
-                trace!("extended CONNECT waits for peer SETTINGS");
-                self.parked.push_back(Envelope::new(req, cb));
-                self.peer.set_parked(true);
-                None
+            match self.peer.poll_extended_connect(cx) {
+                Poll::Ready(true) => return Some((req, cb)),
+                Poll::Ready(false) => {
+                    cb.send(Err(refused(req)));
+                    return None;
+                }
+                // A connection that ends first returns parked requests unsent.
+                Poll::Pending => trace!("extended CONNECT waits for peer SETTINGS"),
             }
         }
+        self.parked.push_back(Envelope::new(req, cb));
+        self.peer.set_parked(true);
+        None
     }
 
-    /// Refuses parked requests once the server is known not to support the protocol,
-    /// and drops callers that stopped waiting while that is still unknown.
+    /// Refuses the extended CONNECT requests at the front once the server is known not to
+    /// support the protocol, and drops callers that stopped waiting while that is still
+    /// unknown.
     fn poll_settle(&mut self, cx: &mut Context<'_>) {
         if self.parked.is_empty() {
             return;
         }
         match self.peer.poll_extended_connect(cx) {
             Poll::Ready(true) => {}
-            Poll::Ready(false) => {
-                for mut parked in self.parked.drain(..) {
-                    if let Some((req, cb)) = parked.take() {
-                        cb.send(Err(refused(req)));
-                    }
-                }
-            }
+            Poll::Ready(false) => self.refuse_leading(),
             Poll::Pending => self
                 .parked
                 .retain_mut(|parked| parked.poll_canceled(cx).is_pending()),
@@ -488,10 +536,22 @@ impl<B> ConnectGate<B> {
         self.peer.set_parked(!self.parked.is_empty());
     }
 
-    /// Takes the oldest parked request once the server enabled the protocol.
-    fn pop_enabled(&mut self) -> Option<Queued<B>> {
-        if self.peer.extended_connect() != Some(true) {
-            return None;
+    /// Refuses the extended CONNECT requests parked ahead of any other request.
+    fn refuse_leading(&mut self) {
+        while let Some((req, cb)) = self.parked.pop_front().and_then(|mut parked| parked.take()) {
+            if !is_extended_connect(&req) {
+                self.parked.push_front(Envelope::new(req, cb));
+                break;
+            }
+            cb.send(Err(refused(req)));
+        }
+    }
+
+    /// Takes the oldest parked request once the server's SETTINGS are known, refusing the
+    /// extended CONNECT requests ahead of it if they did not enable the protocol.
+    fn pop_settled(&mut self) -> Option<Queued<B>> {
+        if !self.peer.extended_connect()? {
+            self.refuse_leading();
         }
         let parked = self.parked.pop_front();
         self.peer.set_parked(!self.parked.is_empty());
@@ -536,6 +596,12 @@ fn canceled_by(err: &::http2::Error) -> Error {
 /// reports [`is_timeout`](Error::is_timeout).
 fn canceled_by_timeout() -> Error {
     Error::new_canceled().with(ping::KeepAliveTimedOut)
+}
+
+/// Whether `req` is sent as an extended CONNECT, with a `:protocol`.
+fn is_extended_connect<B>(req: &Request<B>) -> bool {
+    let extensions = req.extensions();
+    extensions.get::<Protocol>().is_some() || extensions.get::<ExtendedConnect>().is_some()
 }
 
 /// Rejects extended CONNECT to a server that did not enable it.
@@ -755,6 +821,9 @@ pin_project! {
         Task {
             task: Pin<Box<Passes<ConnTask<T, B, E>, Part>>>,
         },
+        Push {
+            forward: Pin<Box<dyn Future<Output = ()> + Send>>,
+        },
     }
 }
 
@@ -774,6 +843,7 @@ where
         match this {
             H2ClientFutureProject::Pipe { pipe } => pipe.poll(cx),
             H2ClientFutureProject::Task { task } => task.as_mut().poll(cx),
+            H2ClientFutureProject::Push { forward } => forward.as_mut().poll(cx),
         }
     }
 }
@@ -790,9 +860,23 @@ where
     body_tx: SendStream<SendBuf<B::Data>>,
     body: B,
     cb: Callback<Request<B>, Response<Incoming>>,
+    on_informational: Option<OnInformational>,
+    raw_trailers: Option<RawTrailers>,
+    expect_continue: Option<ExpectContinue>,
+    pushes: Option<(Pushes, oneshot::Sender<Pushes>)>,
+    // Counts the request as still to send from before its HEADERS were queued (see
+    // `SendingBodies`).
+    sending: Option<Sending>,
 }
 
 impl<B: Body> Unpin for FutCtx<B> {}
+
+/// Holds a request body back until the server answers `100 Continue` (`true`), a final
+/// response arrives first (`false`, or the sender dropped), or `timeout` passes.
+struct ContinueWait {
+    rx: oneshot::Receiver<bool>,
+    timeout: Pin<Box<dyn Sleep>>,
+}
 
 /// The `Connection` future's end of dispatch: settles once the connection task stops
 /// dispatching, and dropping it stops dispatch.
@@ -820,6 +904,8 @@ where
     executor: E,
     // Spawns a request body pipe; set where the executor is known to spawn it.
     spawn_pipe: fn(&mut E, PipeMap<B>),
+    // Spawns the forwarding of a request's server pushes, like `spawn_pipe`.
+    spawn_push: fn(&mut E, Pin<Box<dyn Future<Output = ()> + Send>>),
     /// Extended CONNECT requests waiting on the server's SETTINGS.
     gate: ConnectGate<B>,
     h2_tx: SendRequest<SendBuf<B::Data>>,
@@ -829,6 +915,7 @@ where
     closing: Option<Result<Dispatched>>,
     // `None` once dispatch reported how it ended.
     done: Option<DoneTx>,
+    bodies_sent: Option<BodiesSent>,
 }
 
 // Dispatch never pins its fields, so it is `Unpin` whatever the executor is.
@@ -844,6 +931,12 @@ pin_project! {
         #[pin]
         conn_drop_ref: Option<ConnDropRef>,
         cancel_rx: Option<PipeCancelRx>,
+        continue_wait: Option<ContinueWait>,
+        // Counts its body as still to send until it is done, then hands that to its stream
+        // (see `SendingBodies`).
+        sending: Option<Sending>,
+        // Whether its body still goes once canceled (see `BodiesSent`).
+        finishes: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     }
 }
 
@@ -863,6 +956,14 @@ where
         // response future due to a timeout). If so, reset the h2 stream
         // so that a RST_STREAM is sent and flow-control capacity is freed.
         match this.cancel_rx.as_mut().map(|rx| Pin::new(rx).poll(cx)) {
+            // Once its client's connection ended, its body still sends what that client sent,
+            // its stream then ending with its connection, as that client's did.
+            Some(Poll::Ready(Ok(())))
+                if this.finishes.as_ref().is_some_and(|finishes| finishes()) =>
+            {
+                debug!("client request body send cancelled, finishing the body");
+                *this.cancel_rx = None;
+            }
             Some(Poll::Ready(Ok(()))) => {
                 debug!("client request body send cancelled, resetting stream");
                 this.pipe.as_mut().send_reset(http2::Reason::CANCEL);
@@ -877,10 +978,29 @@ where
             Some(Poll::Pending) | None => {}
         }
 
+        if let Some(wait) = this.continue_wait.as_mut() {
+            match Pin::new(&mut wait.rx).poll(cx) {
+                Poll::Ready(Ok(true)) => *this.continue_wait = None,
+                Poll::Ready(Ok(false) | Err(_)) => {
+                    debug!("final response before 100 Continue; not sending the request body");
+                    this.conn_drop_ref.take().expect(EXPECT_TAKEN_ONCE_MSG);
+                    return Poll::Ready(());
+                }
+                Poll::Pending => {
+                    ready!(wait.timeout.as_mut().poll(cx));
+                    debug!("no 100 Continue before the timeout; sending the request body");
+                    *this.continue_wait = None;
+                }
+            }
+        }
+
         match Pin::new(&mut this.pipe).poll(cx) {
             Poll::Ready(result) => {
                 if let Err(_e) = result {
                     debug!("client request body error: {}", _e);
+                }
+                if let Some(sending) = this.sending.take() {
+                    this.pipe.as_mut().on_sent(move || drop(sending));
                 }
                 drop(this.conn_drop_ref.take().expect(EXPECT_TAKEN_ONCE_MSG));
                 return Poll::Ready(());
@@ -962,6 +1082,11 @@ pin_project! {
         cancel_tx: Option<PipeCancelTx>,
         connect_udp: bool,
         exec: E,
+        on_informational: Option<OnInformational>,
+        continue_tx: Option<oneshot::Sender<bool>>,
+        // The pushes promised on the request, forwarded here until the response's head
+        // arrives, then handed to their own task.
+        pushes: Option<(Pushes, oneshot::Sender<Pushes>)>,
     }
 }
 
@@ -984,7 +1109,42 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
 
+        // Interim (1xx) responses reach the request's callback, in order, before the
+        // final response is taken; a 100 releases a body held back for it.
+        if this.on_informational.is_some() || this.continue_tx.is_some() {
+            while let Poll::Ready(Some(Ok(mut res))) =
+                this.fut.as_mut().get_mut().poll_informational(cx)
+            {
+                if res.status() == StatusCode::CONTINUE
+                    && let Some(tx) = this.continue_tx.take()
+                {
+                    let _ = tx.send(true);
+                }
+                if let Some(callback) = this.on_informational.as_ref() {
+                    record_raw_headers(&mut res);
+                    callback.call(res);
+                }
+            }
+        }
+
+        // Pushes promised ahead of the head go ahead of the response.
+        if let Some((pushes, _)) = this.pushes.as_mut() {
+            pushes.forward(cx);
+        }
         let result = ready!(this.fut.poll(cx));
+        if let Some(tx) = this.continue_tx.take() {
+            let _ = tx.send(false);
+        }
+        if let Some((mut pushes, handoff)) = this.pushes.take()
+            && result.is_ok()
+            && pushes.forward(cx)
+        {
+            let _ = handoff.send(pushes);
+        }
+        let result = result.map(|mut res| {
+            record_raw_headers(&mut res);
+            res
+        });
 
         let ping = this.ping.take().expect("Future polled twice");
         let send_stream = this.send_stream.take().expect("Future polled twice");
@@ -1046,11 +1206,7 @@ where
                 } else {
                     headers::content_length_parse_all(res.headers())
                 };
-                let res = res.map(|stream| {
-                    let ping = ping.for_stream(&stream);
-                    Incoming::h2(stream, content_length.into(), ping)
-                });
-                Poll::Ready(Ok(res))
+                Poll::Ready(Ok(incoming(res, content_length, ping)))
             }
             Err(err) => {
                 ping.ensure_not_timed_out().map_err(|e| (e, None))?;
@@ -1058,6 +1214,110 @@ where
                 debug!("client response error: {}", err);
                 Poll::Ready(Err((Error::new_h2(err), None::<Request<B>>)))
             }
+        }
+    }
+}
+
+/// `res`, a response head arrived with its stream, with the stream as its body.
+fn incoming(
+    res: Response<RecvStream>,
+    content_length: Option<u64>,
+    ping: Recorder,
+) -> Response<Incoming> {
+    // Trailers may follow the body; record their field order.
+    let raw_trailers = RawTrailers::default();
+    let mut res = res.map(|stream| {
+        let ping = ping.for_stream(&stream);
+        Incoming::h2(stream, content_length.into(), ping, raw_trailers.clone())
+    });
+    res.extensions_mut().insert(raw_trailers);
+    res
+}
+
+/// The pushes promised on a request's stream, each sent to a [`ServerPush`]'s receiver as
+/// its promise arrives.
+struct Pushes {
+    promises: PushPromises,
+    tx: tokio::sync::mpsc::UnboundedSender<Box<(Request<()>, PushedResponse)>>,
+    ping: Recorder,
+}
+
+impl Pushes {
+    /// Forwards the pushes promised so far, telling whether more can come.
+    fn forward(&mut self, cx: &mut Context<'_>) -> bool {
+        loop {
+            match self.promises.poll_push_promise(cx) {
+                Poll::Ready(Some(Ok(promise))) => {
+                    let (request, response) = promise.into_parts();
+                    let response = pushed_response(response, self.ping.clone());
+                    let _ = self.tx.send(Box::new((request, response)));
+                }
+                Poll::Ready(_) => return false,
+                Poll::Pending => return true,
+            }
+        }
+    }
+}
+
+/// Forwards the pushes `handoff` hands over until no more can come, or their receiver is
+/// dropped.
+async fn forward_pushes(handoff: oneshot::Receiver<Pushes>) {
+    let Ok(mut pushes) = handoff.await else {
+        return;
+    };
+    let tx = pushes.tx.clone();
+    let mut closed = std::pin::pin!(tx.closed());
+    std::future::poll_fn(|cx| {
+        if closed.as_mut().poll(cx).is_ready() || !pushes.forward(cx) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// A pushed response, read as a request's response is.
+fn pushed_response(response: PushedResponseFuture, ping: Recorder) -> PushedResponse {
+    PushedResponse(Box::pin(async move {
+        let mut res = response.await.map_err(Error::new_h2)?;
+        record_raw_headers(&mut res);
+        let content_length = headers::content_length_parse_all(res.headers());
+        Ok(incoming(res, content_length, ping))
+    }))
+}
+
+/// Records a response head's field order as [`RawHeaders`], as the HTTP/1 parser does,
+/// so repeats interleaved with other fields keep their place.
+fn record_raw_headers<T>(res: &mut Response<T>) {
+    let Some(HeaderOrder(order)) = res.extensions_mut().remove::<HeaderOrder>() else {
+        return;
+    };
+    let raw = ordered_fields(res.headers(), order);
+    res.extensions_mut().insert(RawHeaders(raw));
+}
+
+/// Puts a request's `Host` field into the authority of its URI, which HTTP/2 sends as
+/// `:authority` (RFC 9113 section 8.3.1), as its [`HostAsAuthority`] asks, so a `Host` a
+/// caller sets (relaying an HTTP/1 request, or editing one) names the authority. A value
+/// that isn't an authority stays a field.
+fn host_as_authority<T>(req: &mut Request<T>) {
+    let Some(HostAsAuthority { keep_field }) = req.extensions_mut().remove() else {
+        return;
+    };
+    let Some(authority) = req
+        .headers()
+        .get(HOST)
+        .and_then(|host| Authority::try_from(host.as_bytes()).ok())
+    else {
+        return;
+    };
+    let mut parts = req.uri().clone().into_parts();
+    parts.authority = Some(authority);
+    if let Ok(uri) = Uri::from_parts(parts) {
+        *req.uri_mut() = uri;
+        if !keep_field {
+            req.headers_mut().remove(HOST);
         }
     }
 }
@@ -1074,6 +1334,11 @@ where
 
     pub(crate) fn peer_settings(&self) -> Arc<PeerSettings> {
         self.peer.clone()
+    }
+
+    /// Sends frames of the caller's choosing on the connection while it lives.
+    pub(crate) fn control(&self) -> Control {
+        self.h2_tx.control()
     }
 
     pub(crate) fn current_max_send_streams(&self) -> usize {
@@ -1141,15 +1406,41 @@ where
         // cancels the request.
         let mut pipe_cancel_tx = None;
 
+        // With `Expect: 100-continue`, the response tells the held-back body whether to go.
+        let (continue_wait, continue_tx) = match f.expect_continue.and_then(|expect| expect.wait) {
+            Some((timer, timeout)) => {
+                let (tx, rx) = oneshot::channel();
+                let timeout = timer.sleep(timeout);
+                (Some(ContinueWait { rx, timeout }), Some(tx))
+            }
+            None => (None, None),
+        };
+
         let send_stream = if !f.is_connect {
-            if !f.eos {
-                let mut pipe = PipeToSendStream::new(f.body, f.body_tx);
+            if f.eos {
+                // Its HEADERS still to send until they went.
+                if let Some(sending) = f.sending {
+                    let mut body_tx = f.body_tx;
+                    body_tx.on_sent(move || drop(sending));
+                }
+            } else {
+                let mut pipe = PipeToSendStream::new(f.body, f.body_tx, f.raw_trailers);
 
                 // A body that is already done needs no task of its own. This poll registers
                 // no waker: one left on the stream would wake dispatch as the connection
                 // writes the request, and a pending pipe registers its own task's.
-                match Pin::new(&mut pipe).poll(&mut Context::from_waker(Waker::noop())) {
-                    Poll::Ready(_) => (),
+                let eager = if continue_wait.is_none() {
+                    Pin::new(&mut pipe).poll(&mut Context::from_waker(Waker::noop()))
+                } else {
+                    Poll::Pending
+                };
+                match eager {
+                    // Still to send until what it queued went (see `SendingBodies`).
+                    Poll::Ready(_) => {
+                        if let Some(sending) = f.sending {
+                            Pin::new(&mut pipe).on_sent(move || drop(sending));
+                        }
+                    }
                     Poll::Pending => {
                         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
                         pipe_cancel_tx = Some(cancel_tx);
@@ -1159,6 +1450,12 @@ where
                             pipe,
                             conn_drop_ref: Some(conn_drop_ref),
                             cancel_rx: Some(cancel_rx),
+                            continue_wait,
+                            sending: f.sending,
+                            finishes: self
+                                .bodies_sent
+                                .as_ref()
+                                .map(|sent| Arc::clone(&sent.finishes)),
                         };
                         // The rest of the body is piped on a task of its own.
                         (self.spawn_pipe)(&mut self.executor, pipe);
@@ -1168,7 +1465,12 @@ where
 
             None
         } else {
-            Some(f.body_tx)
+            // Its HEADERS still to send until they went, its tunnel then free to go on.
+            let mut body_tx = f.body_tx;
+            if let Some(sending) = f.sending {
+                body_tx.on_sent(move || drop(sending));
+            }
+            Some(body_tx)
         };
 
         // The connection's reads complete the response, in this task.
@@ -1181,6 +1483,9 @@ where
                 cancel_tx: pipe_cancel_tx,
                 connect_udp: f.connect_udp,
                 exec: self.executor.clone(),
+                on_informational: f.on_informational,
+                continue_tx,
+                pushes: f.pushes,
             },
             call_back: Some(f.cb),
         }
@@ -1232,12 +1537,12 @@ where
                 return Poll::Ready(ControlFlow::Continue(self.poll_pipe(f)));
             }
 
-            let next = match self.gate.pop_enabled() {
-                Some(parked) => Poll::Ready(Some(parked)),
+            let (next, settled) = match self.gate.pop_settled() {
+                Some(parked) => (Poll::Ready(Some(parked)), true),
                 // Parked requests keep dispatch alive after every sender is dropped.
                 None => match self.req_rx.poll_recv(cx) {
-                    Poll::Ready(None) if !self.gate.is_empty() => Poll::Pending,
-                    next => next,
+                    Poll::Ready(None) if !self.gate.is_empty() => (Poll::Pending, false),
+                    next => (next, false),
                 },
             };
             match next {
@@ -1247,13 +1552,29 @@ where
                         trace!("request callback is canceled");
                         continue;
                     }
-                    let Some((req, cb)) = self.gate.admit((req, cb), cx) else {
-                        continue;
+                    let (req, cb) = if settled {
+                        (req, cb)
+                    } else {
+                        let Some(admitted) = self.gate.admit((req, cb), cx) else {
+                            continue;
+                        };
+                        admitted
                     };
                     let (head, body) = req.into_parts();
                     let mut req = ::http::Request::from_parts(head, ());
+                    let on_informational = req.extensions_mut().remove::<OnInformational>();
+                    let server_push = req.extensions_mut().remove::<ServerPush>();
+                    let expect_continue = req
+                        .extensions_mut()
+                        .remove::<ExpectContinue>()
+                        .filter(|_| ExpectContinue::is_expected(req.headers()));
                     headers::strip_connection_headers(req.headers_mut(), true);
-                    if let Some(len) = body.size_hint().exact()
+                    host_as_authority(&mut req);
+                    let imply_length = req
+                        .extensions_mut()
+                        .remove::<NoImpliedContentLength>()
+                        .is_none();
+                    if let Some(len) = body.size_hint().exact().filter(|_| imply_length)
                         && (len != 0 || headers::method_has_defined_payload_semantics(req.method()))
                     {
                         headers::set_content_length_if_missing(req.headers_mut(), len);
@@ -1262,6 +1583,13 @@ where
                     // Sort headers
                     if let Some(header_sort) = req.extensions_mut().remove::<OnPreserveHeader>() {
                         header_sort.call(req.headers_mut());
+                        // `call` groups a repeated name's values: send the fields in the
+                        // order the callback writes them, repeats interleaved in place.
+                        let mut order = Vec::with_capacity(req.headers().len());
+                        header_sort.call_visit(&mut req.headers().clone(), &mut |name, _| {
+                            order.extend(HeaderName::from_bytes(name.as_ref()).ok());
+                        });
+                        req.extensions_mut().insert(HeaderOrder(order));
                     }
 
                     let is_connect = req.method() == Method::CONNECT;
@@ -1286,7 +1614,14 @@ where
                         continue;
                     }
 
-                    let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
+                    // `send_request` clears the extensions.
+                    let raw_trailers = req.extensions().get::<RawTrailers>().cloned();
+                    let sending = self
+                        .bodies_sent
+                        .as_ref()
+                        .map(|sent| Sending::new(&sent.sending));
+                    let (mut fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos)
+                    {
                         Ok(ok) => ok,
                         Err(err) => {
                             debug!("client send request error: {}", err);
@@ -1298,6 +1633,17 @@ where
                         }
                     };
 
+                    let pushes = server_push.map(|ServerPush(tx)| {
+                        let (handoff, handed) = oneshot::channel();
+                        (self.spawn_push)(&mut self.executor, Box::pin(forward_pushes(handed)));
+                        let pushes = Pushes {
+                            promises: fut.push_promises(),
+                            tx,
+                            ping: self.ping.clone(),
+                        };
+                        (pushes, handoff)
+                    });
+
                     let f = FutCtx {
                         is_connect,
                         is_head,
@@ -1307,6 +1653,11 @@ where
                         body_tx,
                         body,
                         cb,
+                        on_informational,
+                        raw_trailers,
+                        expect_continue: expect_continue.filter(|_| !is_connect && !eos),
+                        pushes,
+                        sending,
                     };
 
                     // Check poll_ready() again.

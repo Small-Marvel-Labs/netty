@@ -2604,15 +2604,15 @@ mod conn {
     }
 
     #[tokio::test]
-    async fn http1_canceled_upload_closes_without_flush() {
+    async fn http1_canceled_upload_keeps_sending_its_body() {
         let (_client, mut connection, request) = stalled_upload(StallAfterFirstWrite::new()).await;
 
-        // Cancel mid-body. One poll must finish the connection: the peer never wakes it again,
-        // so a connection that still wants to flush or shut down would hang forever.
+        // Cancel mid-body. The rest of the body still goes out, as a proxy relays what its
+        // client sent before it ended, so the connection waits for the peer to read it.
         drop(request);
         assert!(
-            poll_once(&mut connection).await.is_ready(),
-            "a canceled upload must not wait for a peer that stopped reading"
+            poll_once(&mut connection).await.is_pending(),
+            "a canceled upload must still send the rest of its body"
         );
     }
 

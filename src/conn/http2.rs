@@ -13,6 +13,7 @@ use http_body::Body;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{ResponseFuture, TrySendError};
+pub use crate::proto::http2::client::SendingBodies;
 use crate::{
     Result,
     body::Incoming,
@@ -20,7 +21,7 @@ use crate::{
     error::{BoxError, Error},
     proto::{
         self,
-        http2::{Http2Options, ping},
+        http2::{Control, Http2Options, ping},
     },
     rt::{Time, Timer, bounds::Http2ClientConnExec},
 };
@@ -29,6 +30,7 @@ use crate::{
 pub struct SendRequest<B> {
     dispatch: dispatch::UnboundedSender<Request<B>, Response<Incoming>>,
     peer: Arc<proto::http2::client::PeerSettings>,
+    control: Control,
 }
 
 impl<B> Clone for SendRequest<B> {
@@ -37,6 +39,7 @@ impl<B> Clone for SendRequest<B> {
         SendRequest {
             dispatch: self.dispatch.clone(),
             peer: self.peer.clone(),
+            control: self.control.clone(),
         }
     }
 }
@@ -76,11 +79,19 @@ pub struct Builder<Ex> {
     exec: Ex,
     timer: Time,
     opts: Http2Options,
+    bodies_sent: Option<proto::http2::client::BodiesSent>,
 }
 
 // ===== impl SendRequest
 
 impl<B> SendRequest<B> {
+    /// Sends frames of the caller's choosing on the connection while it lives: SETTINGS,
+    /// PINGs, and its WINDOW_UPDATE policy; also tells the peer's connection preface.
+    #[inline]
+    pub fn control(&self) -> &Control {
+        &self.control
+    }
+
     /// Polls to determine whether this sender can be used yet for a request.
     ///
     /// If the associated connection is closed, this returns an Error.
@@ -246,6 +257,7 @@ where
             exec,
             timer: Time::Empty,
             opts: Default::default(),
+            bodies_sent: None,
         }
     }
 
@@ -268,6 +280,21 @@ where
     #[inline]
     pub fn options(mut self, opts: Http2Options) -> Self {
         self.opts = opts;
+        self
+    }
+
+    /// Has the connection count in `sending` its request bodies still to send, so that its
+    /// transport can tell it holds more to write though it wrote nothing lately (their bodies
+    /// paced, say); and, while `finishes` tells it to, as their client's connection ended,
+    /// send the rest of those canceled or failing with it rather than reset their streams,
+    /// which then end with the connection.
+    #[inline]
+    pub fn sending_bodies(
+        mut self,
+        sending: Arc<SendingBodies>,
+        finishes: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.bodies_sent = Some(proto::http2::client::BodiesSent { sending, finishes });
         self
     }
 
@@ -373,6 +400,19 @@ where
         if let Some(max) = self.opts.max_write_buffer_size {
             builder.max_write_buffer_size(max);
         }
+        if let Some(params) = self.opts.settings_frame {
+            builder.settings_frame(params);
+        }
+        if let Some(frames) = self.opts.preface_frames {
+            builder.preface_frames(frames);
+        }
+        builder.window_update_thresholds(
+            self.opts.connection_window_threshold,
+            self.opts.stream_window_threshold,
+        );
+        if let Some(limit) = self.opts.record_frames {
+            builder.record_frames(limit);
+        }
 
         // Create the ping configuration for the connection.
         let ping_config = ping::Config::new(
@@ -385,13 +425,21 @@ where
         );
 
         let (tx, rx) = dispatch::channel();
-        let h2 =
-            proto::http2::client::handshake(io, rx, builder, ping_config, self.exec, self.timer)
-                .await?;
+        let h2 = proto::http2::client::handshake(
+            io,
+            rx,
+            builder,
+            ping_config,
+            self.exec,
+            self.timer,
+            self.bodies_sent,
+        )
+        .await?;
         Ok((
             SendRequest {
                 dispatch: tx.unbound(),
                 peer: h2.peer_settings(),
+                control: h2.control(),
             },
             Connection {
                 inner: (PhantomData, h2),
