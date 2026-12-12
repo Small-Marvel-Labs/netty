@@ -349,7 +349,7 @@ async fn h2_extended_connect_waits_for_peer_settings() {
         }
         let [first, canceled, last] = connects;
         drop(canceled);
-        // A parked extended CONNECT must not hold back other requests.
+        // A request after a parked extended CONNECT waits behind it, so requests keep their order.
         let get = Request::get("https://localhost/")
             .body(Empty::<Bytes>::new())
             .unwrap();
@@ -417,7 +417,7 @@ async fn h2_extended_connect_waits_for_peer_settings() {
         let expected: &[&str] = match settings {
             None => &[],
             Some(false) => &["/"],
-            Some(true) => &["/", "/a", "/b"],
+            Some(true) => &["/a", "/b", "/"],
         };
         assert_eq!(*paths.lock().unwrap(), expected);
     }
